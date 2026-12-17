@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import struct
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -108,10 +109,10 @@ def parse_dns_response(data: bytes, request: bytes) -> dict:
     flags, questions, answers, _, _ = struct.unpack("!HHHHH", data[2:12])
     if not flags & 0x8000 or flags & 0x7800 or questions != 1:
         raise ValueError("Invalid DNS response header")
-    if flags & 0x0200:
-        return {"ok": False, "error_kind": "truncated", "error": "UDP DNS reply is truncated; TCP fallback is not implemented"}
     if data[12:len(request)] != request[12:]:
         raise ValueError("DNS question does not match request")
+    if flags & 0x0200:
+        return {"ok": False, "error_kind": "truncated", "error": "DNS reply is truncated"}
     rcode = flags & 15
     if rcode:
         return {"ok": False, "error_kind": "dns", "rcode": rcode, "error": f"DNS returned rcode {rcode}"}
@@ -150,6 +151,38 @@ def parse_dns_response(data: bytes, request: bytes) -> dict:
     return {"ok": True, "addresses": sorted(set(addresses))}
 
 
+def _dns_timeout(sock, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("DNS query deadline exceeded")
+    sock.settimeout(remaining)
+
+
+def _dns_read_exact(sock, length, deadline):
+    data = bytearray()
+    while len(data) < length:
+        _dns_timeout(sock, deadline)
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            raise ValueError("Incomplete DNS TCP response")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _dns_tcp_query(server, port, family, request, deadline):
+    # DNS-over-TCP frames start with a two-byte, unsigned message length.
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        _dns_timeout(sock, deadline)
+        sock.connect((server, port))
+        _dns_timeout(sock, deadline)
+        sock.sendall(struct.pack("!H", len(request)) + request)
+        length = struct.unpack("!H", _dns_read_exact(sock, 2, deadline))[0]
+        if length < 12:
+            raise ValueError("Invalid DNS TCP response length")
+        reply = _dns_read_exact(sock, length, deadline)
+    return parse_dns_response(reply, request)
+
+
 def dns_query(target, timeout):
     if not target.get("server"):
         addresses = socket.getaddrinfo(target["name"], None, type=socket.SOCK_STREAM)
@@ -159,14 +192,19 @@ def dns_query(target, timeout):
     # Query AAAA when explicitly expected; otherwise A is the custom-resolver default.
     types = sorted({28 if ipaddress.ip_address(a).version == 6 else 1 for a in target.get("expected_addresses", [])} or {1})
     addresses = []
+    deadline = time.monotonic() + timeout
     with socket.socket(family, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
+        _dns_timeout(sock, deadline)
         sock.connect((server, target["port"]))
         for qtype in types:
             request = dns_packet(target["name"], qtype=qtype)
+            _dns_timeout(sock, deadline)
             sock.send(request)
+            _dns_timeout(sock, deadline)
             reply = sock.recv(65_535)
             result = parse_dns_response(reply, request)
+            if result.get("error_kind") == "truncated":
+                result = _dns_tcp_query(server, target["port"], family, request, deadline)
             if not result["ok"]:
                 return result
             addresses.extend(result["addresses"])
