@@ -72,12 +72,15 @@ constants are rejected. Strings may not contain control characters.
 ### DNS
 
 The system resolver uses getaddrinfo and can return IPv4 and IPv6. A custom
-resolver uses bounded UDP queries. It queries A by default, or A/AAAA according
+resolver uses UDP queries and retries a truncated reply over TCP to the same
+server and port. UDP, TCP and all requested address families share one
+`timeout_seconds` deadline. It queries A by default, or A/AAAA according
 to explicitly expected address families. The parser checks transaction,
 question, lengths, compression loops and CNAME ownership; unrelated answer
 addresses cannot satisfy the check. It is not a recursive resolver, a DNSSEC
-validator, or a replacement for a complete DNS library. Truncated UDP replies
-produce a failed probe; TCP fallback is not implemented.
+validator, or a replacement for a complete DNS library. TCP replies use the same
+packet validation as UDP; incomplete frames and truncated TCP replies fail the
+probe. TCP messages are limited to the DNS protocol's 65,535-byte frame size.
 
 Only a failed resolution plus successful direct TCP to one of its configured
 expected IPs creates the DNS correlation. A wrong but successfully resolved
